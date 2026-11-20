@@ -1,0 +1,985 @@
+"""
+Studio-grade PyQt6 MainWindow for vMix Broadcast Automation.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Dict, List, Optional
+from uuid import uuid4
+
+from PyQt6 import QtCore, QtGui, QtWidgets
+from PyQt6.QtCore import QTime, QTimer, Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.core.config_manager import ConfigManager
+from src.core.models import (
+    TaskStatus,
+    VMixFunction,
+    VMixTask,
+    get_function_metadata,
+)
+from src.core.scheduler import BroadcastScheduler
+from src.core.vmix_client import VMixClient
+from src.gui.widgets import (
+    BroadcastTimeEdit,
+    ClickComboBox,
+    ConnectionStatusIndicator,
+    LogViewer,
+    QtLogHandler,
+    StatusBadge,
+    TriggerTableWidget,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class ConnectionTestWorker(QtCore.QThread):
+    """Background worker for non-blocking vMix HTTP health checks."""
+    result_signal = pyqtSignal(bool, str)
+
+    def __init__(self, client: VMixClient, host: str, parent: Optional[QtCore.QObject] = None) -> None:
+        super().__init__(parent)
+        self.client = client
+        self.host = host
+
+    def run(self) -> None:
+        try:
+            self.client.host = self.client._normalize_host(self.host)
+            self.client.api_url = f"{self.client.host}/api"
+            success, message = self.client.test_connection()
+            self.result_signal.emit(success, message)
+        except Exception as exc:
+            self.result_signal.emit(False, str(exc))
+
+
+class MainWindow(QMainWindow):
+    """
+    Main broadcast automation operator interface for vMix live productions.
+    """
+
+    task_updated_signal = pyqtSignal(object)  # VMixTask thread-safe bridge
+    schedule_finished_signal = pyqtSignal()  # Schedule completion bridge
+
+    COL_ON = 0
+    COL_TIME = 1
+    COL_FUNCTION = 2
+    COL_INPUT = 3
+    COL_DURATION = 4
+    COL_STATUS = 5
+    COL_DELETE = 6
+
+    def __init__(
+        self,
+        vmix_client: Optional[VMixClient] = None,
+        scheduler: Optional[BroadcastScheduler] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("vMix Live Broadcast Automation Studio")
+        self.setMinimumSize(980, 720)
+
+        # Core engine initialization
+        self.vmix_client = vmix_client or VMixClient()
+        self.scheduler = scheduler or BroadcastScheduler(
+            vmix_client=self.vmix_client,
+            on_task_updated=self._thread_safe_on_task_updated,
+            on_schedule_finished=self.schedule_finished_signal.emit,
+        )
+        # Ensure scheduler callbacks route through Qt signals
+        self.scheduler._on_task_updated = self._thread_safe_on_task_updated
+        self.scheduler._on_schedule_finished = self.schedule_finished_signal.emit
+        self.task_updated_signal.connect(self._on_task_updated_slot)
+        self.schedule_finished_signal.connect(self._on_schedule_finished_slot)
+
+        # Active test worker reference
+        self._test_worker: Optional[ConnectionTestWorker] = None
+
+        # Row to task mapping: task_id -> VMixTask
+        self._task_map: Dict[str, VMixTask] = {}
+        self._is_armed: bool = False
+
+        # Setup UI
+        self._setup_ui()
+        self._setup_logging()
+        self._setup_clock_timer()
+
+        # Initial state
+        self._update_arm_state_ui(is_armed=False)
+
+    # ------------------------------------------------------------------------
+    # UI Setup
+    # ------------------------------------------------------------------------
+
+    def _setup_ui(self) -> None:
+        central_widget = QWidget(self)
+        self.setCentralWidget(central_widget)
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(12, 12, 12, 12)
+        main_layout.setSpacing(10)
+
+        # 1. Top Bar: Connection & Real-time Broadcast Clock
+        top_bar = self._create_top_bar()
+        main_layout.addWidget(top_bar)
+
+        # 2. Control Bar: ARM / DISARM & Presets
+        control_bar = self._create_control_bar()
+        main_layout.addWidget(control_bar)
+
+        # 3. Main Workspace: Splitter with Table and Live Event Log
+        workspace_splitter = QSplitter(Qt.Orientation.Vertical)
+        workspace_splitter.setChildrenCollapsible(False)
+
+        table_panel = self._create_table_panel()
+        log_panel = self._create_log_panel()
+
+        workspace_splitter.addWidget(table_panel)
+        workspace_splitter.addWidget(log_panel)
+        workspace_splitter.setStretchFactor(0, 4)
+        workspace_splitter.setStretchFactor(1, 1)
+
+        main_layout.addWidget(workspace_splitter)
+
+    def _create_top_bar(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("TopBar")
+        panel.setStyleSheet(
+            """
+            QFrame#TopBar {
+                background-color: #20212B;
+                border: 1px solid #2F3140;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            """
+        )
+        layout = QHBoxLayout(panel)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(12)
+
+        # Target Host
+        host_label = QLabel("vMix Host:")
+        host_label.setStyleSheet("font-weight: bold; color: #CFD8DC;")
+        self.host_input = QLineEdit(self.vmix_client.host)
+        self.host_input.setPlaceholderText("http://127.0.0.1:8088")
+        self.host_input.setFixedWidth(240)
+
+        # Test Connect Button
+        self.btn_test_connect = QPushButton("Test Connect")
+        self.btn_test_connect.setFixedWidth(110)
+        self.btn_test_connect.clicked.connect(self._on_test_connect_clicked)
+
+        # Connection Indicator
+        self.connection_indicator = ConnectionStatusIndicator()
+
+        layout.addWidget(host_label)
+        layout.addWidget(self.host_input)
+        layout.addWidget(self.btn_test_connect)
+        layout.addWidget(self.connection_indicator)
+
+        layout.addStretch()
+
+        # Broadcast System Clock
+        clock_container = QWidget()
+        clock_layout = QHBoxLayout(clock_container)
+        clock_layout.setContentsMargins(0, 0, 0, 0)
+        clock_layout.setSpacing(6)
+
+        clock_title = QLabel("ON-AIR TIME:")
+        clock_title.setStyleSheet("font-size: 11px; font-weight: bold; color: #78909C; letter-spacing: 1px;")
+
+        self.clock_label = QLabel("00:00:00")
+        self.clock_label.setObjectName("ClockLabel")
+        self.clock_label.setStyleSheet(
+            """
+            QLabel#ClockLabel {
+                font-family: 'JetBrains Mono', 'Menlo', 'Consolas', monospace;
+                font-size: 26px;
+                font-weight: 800;
+                color: #00E5FF;
+                letter-spacing: 1px;
+                padding: 0 4px;
+            }
+            """
+        )
+
+        clock_layout.addWidget(clock_title)
+        clock_layout.addWidget(self.clock_label)
+        layout.addWidget(clock_container)
+
+        return panel
+
+    def _create_control_bar(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("ControlBar")
+        panel.setStyleSheet(
+            """
+            QFrame#ControlBar {
+                background-color: #20212B;
+                border: 1px solid #2F3140;
+                border-radius: 8px;
+            }
+            """
+        )
+        layout = QHBoxLayout(panel)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(10)
+
+        # ARM / START
+        self.btn_arm = QPushButton("▶ ARM / START")
+        self.btn_arm.setObjectName("BtnArm")
+        self.btn_arm.setMinimumHeight(38)
+        self.btn_arm.setFixedWidth(140)
+        self.btn_arm.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_arm.setStyleSheet(
+            """
+            QPushButton#BtnArm {
+                background-color: #2E7D32;
+                color: #FFFFFF;
+                font-weight: 800;
+                font-size: 13px;
+                border: 1px solid #388E3C;
+                border-radius: 6px;
+            }
+            QPushButton#BtnArm:hover { background-color: #388E3C; }
+            QPushButton#BtnArm:disabled { background-color: #1B3520; color: #6E8873; border-color: #25452B; }
+            """
+        )
+        self.btn_arm.clicked.connect(self._on_arm_clicked)
+
+        # DISARM / STOP
+        self.btn_disarm = QPushButton("■ DISARM / STOP")
+        self.btn_disarm.setObjectName("BtnDisarm")
+        self.btn_disarm.setMinimumHeight(38)
+        self.btn_disarm.setFixedWidth(140)
+        self.btn_disarm.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_disarm.setStyleSheet(
+            """
+            QPushButton#BtnDisarm {
+                background-color: #C62828;
+                color: #FFFFFF;
+                font-weight: 800;
+                font-size: 13px;
+                border: 1px solid #D32F2F;
+                border-radius: 6px;
+            }
+            QPushButton#BtnDisarm:hover { background-color: #D32F2F; }
+            QPushButton#BtnDisarm:disabled { background-color: #4A1B1B; color: #8A5A5A; border-color: #381515; }
+            """
+        )
+        self.btn_disarm.clicked.connect(self._on_disarm_clicked)
+
+        # Reset Statuses
+        self.btn_reset_statuses = QPushButton("↺ Reset Statuses")
+        self.btn_reset_statuses.setMinimumHeight(38)
+        self.btn_reset_statuses.clicked.connect(self._on_reset_statuses_clicked)
+
+        layout.addWidget(self.btn_arm)
+        layout.addWidget(self.btn_disarm)
+        layout.addWidget(self.btn_reset_statuses)
+
+        layout.addStretch()
+
+        # Presets Management
+        self.btn_load_preset = QPushButton("📂 Load Preset")
+        self.btn_load_preset.setMinimumHeight(36)
+        self.btn_load_preset.clicked.connect(self._on_load_preset_clicked)
+
+        self.btn_save_preset = QPushButton("💾 Save Preset")
+        self.btn_save_preset.setMinimumHeight(36)
+        self.btn_save_preset.clicked.connect(self._on_save_preset_clicked)
+
+        layout.addWidget(self.btn_load_preset)
+        layout.addWidget(self.btn_save_preset)
+
+        return panel
+
+    def _create_table_panel(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        # Title bar above table
+        title_bar = QHBoxLayout()
+        title_bar.setSpacing(8)
+
+        table_title = QLabel("SCHEDULED TRIGGER TIMERS")
+        table_title.setStyleSheet("font-weight: 800; font-size: 12px; color: #90A4AE; letter-spacing: 0.5px;")
+        title_bar.addWidget(table_title)
+        title_bar.addStretch()
+
+        layout.addLayout(title_bar)
+
+        # TriggerTableWidget with keyboard Delete/Backspace interception
+        self.table = TriggerTableWidget()
+        self.table.setColumnCount(7)
+        self.table.setHorizontalHeaderLabels([
+            "On",
+            "Time (HH:MM:SS)",
+            "Function",
+            "Input",
+            "Duration (ms)",
+            "Status",
+            "",
+        ])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(True)
+        self.table.setAlternatingRowColors(True)
+
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(self.COL_ON, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_ON, 45)
+
+        header.setSectionResizeMode(self.COL_TIME, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_TIME, 120)
+
+        header.setSectionResizeMode(self.COL_FUNCTION, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_FUNCTION, 170)
+
+        header.setSectionResizeMode(self.COL_INPUT, QHeaderView.ResizeMode.Stretch)
+
+        header.setSectionResizeMode(self.COL_DURATION, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_DURATION, 110)
+
+        header.setSectionResizeMode(self.COL_STATUS, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_STATUS, 80)
+
+        header.setSectionResizeMode(self.COL_DELETE, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_DELETE, 38)
+
+        # Open combo dropdown immediately when clicking on function cell
+        self.table.cellClicked.connect(self._on_table_cell_clicked)
+        # Delete selected rows when Delete or Backspace key is pressed
+        self.table.delete_requested.connect(self._delete_selected_rows)
+
+        layout.addWidget(self.table)
+
+        # Prominent "+" button beneath the table to append new triggers
+        self.btn_add_trigger = QPushButton("+")
+        self.btn_add_trigger.setObjectName("BtnAddTrigger")
+        self.btn_add_trigger.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_trigger.setToolTip("Add new trigger row")
+        self.btn_add_trigger.setStyleSheet(
+            """
+            QPushButton#BtnAddTrigger {
+                background-color: #0087FF;
+                color: #FFFFFF;
+                font-size: 20px;
+                font-weight: 800;
+                border: none;
+                border-radius: 5px;
+                min-height: 34px;
+            }
+            QPushButton#BtnAddTrigger:hover {
+                background-color: #0073DB;
+            }
+            QPushButton#BtnAddTrigger:pressed {
+                background-color: #005BB5;
+            }
+            QPushButton#BtnAddTrigger:disabled {
+                background-color: #1A3550;
+                color: #4A6580;
+            }
+            """
+        )
+        self.btn_add_trigger.clicked.connect(self._on_add_trigger_clicked)
+        layout.addWidget(self.btn_add_trigger)
+
+        return container
+
+    def _create_log_panel(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        title = QLabel("LIVE EVENT LOG")
+        title.setStyleSheet("font-weight: 800; font-size: 11px; color: #78909C; letter-spacing: 0.5px;")
+        header.addWidget(title)
+
+        header.addStretch()
+
+        btn_clear_log = QPushButton("Clear Log")
+        btn_clear_log.setFixedHeight(22)
+        btn_clear_log.setStyleSheet("font-size: 10px; padding: 0 8px;")
+        btn_clear_log.clicked.connect(lambda: self.log_viewer.clear())
+        header.addWidget(btn_clear_log)
+
+        layout.addLayout(header)
+
+        self.log_viewer = LogViewer()
+        self.log_viewer.setFixedHeight(135)
+        layout.addWidget(self.log_viewer)
+
+        return container
+
+    # ------------------------------------------------------------------------
+    # Logging & Clock Setup
+    # ------------------------------------------------------------------------
+
+    def _setup_logging(self) -> None:
+        """Attach thread-safe QtLogHandler to the root logger."""
+        self.log_handler = QtLogHandler()
+        self.log_handler.emitter.log_signal.connect(self.log_viewer.append_log)
+        root_logger = logging.getLogger()
+        root_logger.addHandler(self.log_handler)
+        root_logger.setLevel(logging.INFO)
+        logger.info("Application initialized in broadcast studio mode.")
+
+    def _setup_clock_timer(self) -> None:
+        """High-precision 200ms real-time broadcast clock updater."""
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(200)
+        self._clock_timer.timeout.connect(self._update_clock)
+        self._clock_timer.start()
+        self._update_clock()
+
+    def _update_clock(self) -> None:
+        self.clock_label.setText(QTime.currentTime().toString("HH:mm:ss"))
+
+    # ------------------------------------------------------------------------
+    # Table Operations & Task Mapping
+    # ------------------------------------------------------------------------
+
+    def add_task_to_table(self, task: VMixTask) -> int:
+        """Insert a task row into the table with all interactive controls."""
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+
+        self._task_map[task.id] = task
+
+        # Row anchor item storing task UUID
+        id_item = QTableWidgetItem()
+        id_item.setData(Qt.ItemDataRole.UserRole, task.id)
+        self.table.setItem(row, self.COL_ON, id_item)
+
+        # Col 0: On (Checkbox)
+        cb_container = QWidget()
+        cb_layout = QHBoxLayout(cb_container)
+        cb_layout.setContentsMargins(0, 0, 0, 0)
+        cb_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        checkbox = QCheckBox()
+        checkbox.setChecked(task.is_enabled)
+        checkbox.toggled.connect(lambda checked, tid=task.id: self._on_task_enabled_toggled(tid, checked))
+        cb_layout.addWidget(checkbox)
+        self.table.setCellWidget(row, self.COL_ON, cb_container)
+
+        # Col 1: Time (BroadcastTimeEdit with "99:99:99;0" input mask)
+        time_edit = BroadcastTimeEdit(task.trigger_time)
+        time_edit.timeChanged.connect(lambda time_str, tid=task.id: self._on_task_time_changed(tid, time_str))
+        self.table.setCellWidget(row, self.COL_TIME, time_edit)
+
+        # Col 2: Function (ClickComboBox, non-editable, opens on click)
+        func_combo = ClickComboBox()
+        func_combo.setEditable(False)
+        for member in VMixFunction:
+            if func_combo.findText(member.value) == -1:
+                func_combo.addItem(member.value)
+        func_combo.setCurrentText(task.function_name)
+        func_combo.currentTextChanged.connect(
+            lambda text, tid=task.id: self._on_task_function_changed(tid, text)
+        )
+        self.table.setCellWidget(row, self.COL_FUNCTION, func_combo)
+
+        # Col 3: Input (QLineEdit)
+        input_edit = QLineEdit(task.input_target or "")
+        input_edit.setPlaceholderText("Input # / Name")
+        input_edit.textChanged.connect(lambda text, tid=task.id: self._on_task_input_changed(tid, text))
+        self.table.setCellWidget(row, self.COL_INPUT, input_edit)
+
+        # Col 4: Duration (QSpinBox)
+        duration_spin = QSpinBox()
+        duration_spin.setRange(0, 60000)
+        duration_spin.setSingleStep(100)
+        duration_spin.setSpecialValueText("—")
+        duration_spin.setValue(task.duration_ms or 0)
+        duration_spin.valueChanged.connect(
+            lambda val, tid=task.id: self._on_task_duration_changed(tid, val)
+        )
+        self.table.setCellWidget(row, self.COL_DURATION, duration_spin)
+
+        # Col 5: Status Badge
+        badge = StatusBadge(status=task.status)
+        self.table.setCellWidget(row, self.COL_STATUS, badge)
+
+        # Col 6: Delete Action Button (✕)
+        del_container = QWidget()
+        del_layout = QHBoxLayout(del_container)
+        del_layout.setContentsMargins(0, 0, 0, 0)
+        del_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        del_btn = QPushButton("✕")
+        del_btn.setObjectName("BtnDeleteRow")
+        del_btn.setFixedSize(26, 26)
+        del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        del_btn.setToolTip("Delete this trigger")
+        del_btn.setStyleSheet(
+            """
+            QPushButton#BtnDeleteRow {
+                background-color: transparent;
+                color: #78909C;
+                font-size: 13px;
+                font-weight: bold;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                padding: 0;
+            }
+            QPushButton#BtnDeleteRow:hover {
+                background-color: #372A30;
+                color: #FF5252;
+                border: 1px solid #FF5252;
+            }
+            QPushButton#BtnDeleteRow:pressed {
+                background-color: #4A1B22;
+                color: #FF1744;
+            }
+            QPushButton#BtnDeleteRow:disabled {
+                color: #454754;
+                background-color: transparent;
+                border: 1px solid transparent;
+            }
+            """
+        )
+        del_btn.clicked.connect(lambda _, tid=task.id: self._on_delete_row_clicked(tid))
+        del_layout.addWidget(del_btn)
+        if self._is_armed:
+            del_container.setEnabled(False)
+        self.table.setCellWidget(row, self.COL_DELETE, del_container)
+
+        self.table.setRowHeight(row, 36)
+
+        # Apply smart field locking/dimming for Input and Duration based on selected function
+        self._update_row_field_states(row)
+        return row
+
+    def _find_row_by_task_id(self, task_id: str) -> Optional[int]:
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, self.COL_ON)
+            if item and item.data(Qt.ItemDataRole.UserRole) == task_id:
+                return r
+        return None
+
+    def _on_table_cell_clicked(self, row: int, col: int) -> None:
+        """Immediately display dropdown when clicking anywhere in Function column."""
+        if col == self.COL_FUNCTION and not self._is_armed:
+            widget = self.table.cellWidget(row, col)
+            if isinstance(widget, QComboBox):
+                widget.showPopup()
+
+    def _update_row_field_states(self, row: int) -> None:
+        """
+        Dynamically enable/disable and visually style Input and Duration cells
+        based on the command's parameter support metadata.
+        """
+        item = self.table.item(row, self.COL_ON)
+        if not item:
+            return
+        task_id = item.data(Qt.ItemDataRole.UserRole)
+        task = self._task_map.get(task_id)
+
+        func_widget = self.table.cellWidget(row, self.COL_FUNCTION)
+        input_widget = self.table.cellWidget(row, self.COL_INPUT)
+        duration_widget = self.table.cellWidget(row, self.COL_DURATION)
+
+        if not isinstance(func_widget, QComboBox) or not isinstance(input_widget, QLineEdit) or not isinstance(duration_widget, QSpinBox):
+            return
+
+        func_name = func_widget.currentText().strip()
+        meta = get_function_metadata(func_name)
+
+        if self._is_armed:
+            input_widget.setEnabled(False)
+            duration_widget.setEnabled(False)
+            return
+
+        # Input field
+        input_widget.setEnabled(meta.supports_input)
+        if not meta.supports_input:
+            input_widget.setPlaceholderText("N/A")
+            input_widget.setText("")
+            if task:
+                task.input_target = None
+            input_widget.setStyleSheet(
+                "background-color: #15161C; color: #555866; border: 1px solid #23242E;"
+            )
+        else:
+            input_widget.setPlaceholderText("Input # / Name")
+            if task and task.input_target:
+                input_widget.setText(task.input_target)
+            input_widget.setStyleSheet("")
+
+        # Duration field
+        duration_widget.setEnabled(meta.supports_duration)
+        if not meta.supports_duration:
+            duration_widget.setValue(0)
+            if task:
+                task.duration_ms = None
+            duration_widget.setStyleSheet(
+                "background-color: #15161C; color: #555866; border: 1px solid #23242E;"
+            )
+        else:
+            if task and task.duration_ms:
+                duration_widget.setValue(task.duration_ms)
+            duration_widget.setStyleSheet("")
+
+    # ------------------------------------------------------------------------
+    # Cell Value Change Handlers
+    # ------------------------------------------------------------------------
+
+    def _on_task_enabled_toggled(self, task_id: str, checked: bool) -> None:
+        if task_id in self._task_map:
+            self._task_map[task_id].is_enabled = checked
+
+    def _on_task_time_changed(self, task_id: str, time_str: str) -> None:
+        if task_id in self._task_map:
+            self._task_map[task_id].trigger_time = time_str
+
+    def _on_task_function_changed(self, task_id: str, text: str) -> None:
+        if task_id in self._task_map and text.strip():
+            self._task_map[task_id].function = text.strip()
+        row = self._find_row_by_task_id(task_id)
+        if row is not None:
+            self._update_row_field_states(row)
+
+    def _on_task_input_changed(self, task_id: str, text: str) -> None:
+        if task_id in self._task_map:
+            self._task_map[task_id].input_target = text.strip() if text.strip() else None
+
+    def _on_task_duration_changed(self, task_id: str, val: int) -> None:
+        if task_id in self._task_map:
+            self._task_map[task_id].duration_ms = val if val > 0 else None
+
+    # ------------------------------------------------------------------------
+    # Table Modification Actions
+    # ------------------------------------------------------------------------
+
+    def _on_add_trigger_clicked(self) -> None:
+        """Add a new trigger row with sensible default broadcast parameters."""
+        if self._is_armed:
+            logger.warning("Adding triggers is blocked while scheduler is ARMED.")
+            return
+
+        next_time = QTime.currentTime().addSecs(60).toString("HH:mm:ss")
+        new_task = VMixTask(
+            id=str(uuid4()),
+            trigger_time=next_time,
+            function=VMixFunction.Cut,
+            is_enabled=True,
+            status=TaskStatus.PENDING,
+        )
+        self.add_task_to_table(new_task)
+        logger.info("Added new trigger task: %s at %s", new_task.function_name, new_task.trigger_time)
+
+    def _remove_row(self, row: int) -> None:
+        """Helper to remove a single row and unregister its task from the scheduler."""
+        item = self.table.item(row, self.COL_ON)
+        if item:
+            task_id = item.data(Qt.ItemDataRole.UserRole)
+            if task_id:
+                self._task_map.pop(task_id, None)
+                self.scheduler.remove_task(task_id)
+        self.table.removeRow(row)
+
+    def _on_delete_row_clicked(self, task_id: str) -> None:
+        """Handle row-level delete button click (✕)."""
+        if self._is_armed:
+            logger.warning("Trigger deletion is blocked while scheduler is ARMED.")
+            return
+
+        row = self._find_row_by_task_id(task_id)
+        if row is not None:
+            self._remove_row(row)
+            logger.info("Deleted trigger row for task: %s", task_id)
+
+    def _delete_selected_rows(self) -> None:
+        """Delete all selected rows from the table, triggered by Delete/Backspace keys."""
+        if self._is_armed:
+            logger.warning("Trigger deletion is blocked while scheduler is ARMED.")
+            return
+
+        selected_rows = sorted(
+            list(set(index.row() for index in self.table.selectedIndexes())),
+            reverse=True,
+        )
+        if not selected_rows:
+            return
+
+        for row in selected_rows:
+            self._remove_row(row)
+
+        logger.info("Removed %d selected trigger(s).", len(selected_rows))
+
+    def _on_remove_trigger_clicked(self) -> None:
+        """Legacy programmatic helper forwarding to _delete_selected_rows."""
+        self._delete_selected_rows()
+
+    def _on_clear_triggers_clicked(self) -> None:
+        """Clear all tasks from the table."""
+        if self._is_armed or self.table.rowCount() == 0:
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Clear All Triggers",
+            "Are you sure you want to clear all scheduled triggers?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.table.setRowCount(0)
+            self._task_map.clear()
+            self.scheduler.clear_tasks()
+            logger.info("Cleared all triggers.")
+
+    # ------------------------------------------------------------------------
+    # Thread-Safe Task Update Handling
+    # ------------------------------------------------------------------------
+
+    def _thread_safe_on_task_updated(self, task: VMixTask) -> None:
+        """Callback invoked from scheduler thread. Routes safely through Qt signal."""
+        self.task_updated_signal.emit(task)
+
+    @QtCore.pyqtSlot(object)
+    def _on_task_updated_slot(self, task: VMixTask) -> None:
+        """Main thread slot: updates table status badge and handles UI feedback."""
+        row = self._find_row_by_task_id(task.id)
+        if row is not None:
+            badge_widget = self.table.cellWidget(row, self.COL_STATUS)
+            if isinstance(badge_widget, StatusBadge):
+                badge_widget.set_status(task.status, task.error_message)
+
+    @QtCore.pyqtSlot()
+    def _on_schedule_finished_slot(self) -> None:
+        """
+        Slot invoked when all active tasks in the schedule have completed execution.
+        Disarms the UI automatically WITHOUT asking for status reset.
+        """
+        self._update_arm_state_ui(is_armed=False)
+        logger.info("All active triggers executed. Scheduler automatically disarmed.")
+
+    # ------------------------------------------------------------------------
+    # ARM / DISARM & Scheduler Control
+    # ------------------------------------------------------------------------
+
+    def _on_arm_clicked(self) -> None:
+        """Arm the scheduler, locking table editing to prevent on-air mistakes."""
+        # 1. Check that all trigger times in the table are valid
+        for r in range(self.table.rowCount()):
+            time_widget = self.table.cellWidget(r, self.COL_TIME)
+            if isinstance(time_widget, BroadcastTimeEdit) and not time_widget.is_valid():
+                QMessageBox.warning(
+                    self,
+                    "Invalid Trigger Time",
+                    f"Row {r + 1} contains an invalid time ({time_widget.get_time()}).\n"
+                    "Please correct it to valid 'HH:MM:SS' format before arming.",
+                )
+                time_widget.setFocus()
+                return
+
+        # 2. Count active and total tasks
+        tasks = list(self._task_map.values())
+        total_count = len(tasks)
+        active_count = sum(1 for t in tasks if t.is_enabled)
+
+        if active_count == 0:
+            logger.warning("No active tasks selected")
+            QMessageBox.warning(
+                self,
+                "No Active Tasks",
+                "No active tasks selected. Please enable at least one trigger before arming.",
+            )
+            return
+
+        # 3. Sync host
+        host = self.host_input.text().strip()
+        self.vmix_client.host = self.vmix_client._normalize_host(host)
+        self.vmix_client.api_url = f"{self.vmix_client.host}/api"
+
+        # 4. Sync scheduler tasks
+        self.scheduler.clear_tasks()
+        for task in tasks:
+            self.scheduler.add_task(task)
+
+        # 5. Start scheduler
+        self.scheduler.start()
+        self._update_arm_state_ui(is_armed=True)
+        logger.info(f"BROADCAST SCHEDULER ARMED: {active_count} out of {total_count} tasks are active")
+
+    def _on_disarm_clicked(self) -> None:
+        """Disarm the scheduler manually, unlock editing, and prompt to reset statuses."""
+        # 1. Stop scheduler and unlock interface
+        self.scheduler.stop()
+        self._update_arm_state_ui(is_armed=False)
+        logger.info(">>> BROADCAST SCHEDULER DISARMED <<<")
+
+        # 2. Prompt for status reset (only upon manual disarm)
+        reply = QMessageBox.question(
+            self,
+            "Disarm Scheduler",
+            "Reset status?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._on_reset_statuses_clicked()
+
+    def _on_reset_statuses_clicked(self) -> None:
+        """Reset all task statuses to PENDING in the scheduler and table."""
+        self.scheduler.reset_statuses()
+        for task in self._task_map.values():
+            task.status = TaskStatus.PENDING
+            task.error_message = None
+            row = self._find_row_by_task_id(task.id)
+            if row is not None:
+                badge = self.table.cellWidget(row, self.COL_STATUS)
+                if isinstance(badge, StatusBadge):
+                    badge.set_status(TaskStatus.PENDING)
+        logger.info("Reset all trigger statuses to PENDING.")
+
+    def _update_arm_state_ui(self, is_armed: bool) -> None:
+        """Lock or unlock interactive controls based on ARM state."""
+        self._is_armed = is_armed
+        self.btn_arm.setEnabled(not is_armed)
+        self.btn_disarm.setEnabled(is_armed)
+
+        # Editing controls locked during broadcast
+        self.host_input.setEnabled(not is_armed)
+        self.btn_test_connect.setEnabled(not is_armed)
+        self.btn_add_trigger.setEnabled(not is_armed)
+        self.btn_load_preset.setEnabled(not is_armed)
+
+        # Lock/unlock cell widgets in table
+        for r in range(self.table.rowCount()):
+            cb_container = self.table.cellWidget(r, self.COL_ON)
+            if cb_container:
+                cb_container.setEnabled(not is_armed)
+            time_widget = self.table.cellWidget(r, self.COL_TIME)
+            if time_widget:
+                time_widget.setEnabled(not is_armed)
+            func_widget = self.table.cellWidget(r, self.COL_FUNCTION)
+            if func_widget:
+                func_widget.setEnabled(not is_armed)
+            del_container = self.table.cellWidget(r, self.COL_DELETE)
+            if del_container:
+                del_container.setEnabled(not is_armed)
+
+            # Smart fields: lock or update according to metadata
+            self._update_row_field_states(r)
+
+    # ------------------------------------------------------------------------
+    # Connection Testing
+    # ------------------------------------------------------------------------
+
+    def _on_test_connect_clicked(self) -> None:
+        """Initiate background connection test."""
+        host = self.host_input.text().strip()
+        self.btn_test_connect.setEnabled(False)
+        self.connection_indicator.set_state(ConnectionStatusIndicator.STATE_CONNECTING)
+
+        self._test_worker = ConnectionTestWorker(self.vmix_client, host, self)
+        self._test_worker.result_signal.connect(self._on_connection_test_finished)
+        self._test_worker.start()
+
+    def _on_connection_test_finished(self, success: bool, message: str) -> None:
+        self.btn_test_connect.setEnabled(True)
+        if success:
+            self.connection_indicator.set_state(
+                ConnectionStatusIndicator.STATE_CONNECTED,
+                detail="Connection verified (HTTP 200)",
+            )
+            logger.info("vMix connection test SUCCESS: %s", self.vmix_client.host)
+        else:
+            self.connection_indicator.set_state(
+                ConnectionStatusIndicator.STATE_ERROR,
+                detail=message,
+            )
+            logger.error("vMix connection test FAILED: %s", message)
+
+    # ------------------------------------------------------------------------
+    # Preset Save / Load
+    # ------------------------------------------------------------------------
+
+    def _on_save_preset_clicked(self) -> None:
+        """Export current tasks and host configuration to a JSON preset file."""
+        filepath, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Broadcast Preset",
+            "",
+            "JSON Preset Files (*.json);;All Files (*)",
+        )
+        if not filepath:
+            return
+
+        try:
+            tasks = list(self._task_map.values())
+            host = self.host_input.text().strip()
+            ConfigManager.save_preset(filepath, host, tasks)
+            logger.info("Preset saved successfully to: %s", filepath)
+            QMessageBox.information(self, "Preset Saved", f"Successfully saved preset with {len(tasks)} triggers.")
+        except Exception as exc:
+            logger.exception("Failed to save preset: %s", exc)
+            QMessageBox.warning(self, "Save Preset Error", f"Could not save preset file:\n{exc}")
+
+    def _on_load_preset_clicked(self) -> None:
+        """Load a JSON preset file and populate the workspace."""
+        filepath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Broadcast Preset",
+            "",
+            "JSON Preset Files (*.json);;All Files (*)",
+        )
+        if not filepath:
+            return
+
+        try:
+            host, tasks = ConfigManager.load_preset(filepath)
+            self.host_input.setText(host)
+            self.table.setRowCount(0)
+            self._task_map.clear()
+            self.scheduler.clear_tasks()
+
+            for task in tasks:
+                self.add_task_to_table(task)
+                self.scheduler.add_task(task)
+
+            logger.info("Loaded preset '%s' with %d tasks (host: %s)", filepath, len(tasks), host)
+            QMessageBox.information(self, "Preset Loaded", f"Successfully loaded {len(tasks)} triggers.")
+        except Exception as exc:
+            logger.exception("Failed to load preset: %s", exc)
+            QMessageBox.warning(self, "Load Preset Error", f"Could not load preset file:\n{exc}")
+
+    # ------------------------------------------------------------------------
+    # Application Shutdown
+    # ------------------------------------------------------------------------
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """Ensure clean scheduler shutdown before exiting."""
+        logger.info("Closing application. Stopping background scheduler...")
+        if self.scheduler.is_running():
+            self.scheduler.stop()
+        if self._test_worker and self._test_worker.isRunning():
+            self._test_worker.wait(1000)
+        event.accept()
