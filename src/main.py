@@ -23,10 +23,8 @@ for p in (str(base_dir), str(base_dir / "src")):
 from PyQt6.QtGui import QColor, QFont, QPalette
 from PyQt6.QtWidgets import QApplication
 
-from src.core.models import VMixFunction, VMixTask
-from src.core.scheduler import BroadcastScheduler
-from src.core.vmix_client import VMixClient
-from src.gui.main_window import MainWindow
+from src.engine import BroadcastScheduler, VMixClient, VMixFunction, VMixTask
+from src.ui import MainWindow
 
 DARK_STUDIO_QSS = """
 /* Global Window and Base Styles */

@@ -10,15 +10,15 @@ from pydantic import ValidationError
 import requests
 from requests.exceptions import ConnectionError as ReqConnectionError, RequestException, Timeout
 
-from src.core.models import (
+from src.engine import (
     FUNCTION_METADATA,
     FunctionMetadata,
     TaskStatus,
+    VMixClient,
     VMixFunction,
     VMixTask,
     get_function_metadata,
 )
-from src.core.vmix_client import VMixClient
 
 
 class TestVMixModels(unittest.TestCase):

@@ -13,11 +13,20 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QCheckBox, QLineEdit, QMessageBox, QSpinBox
 
-from src.core.models import TaskStatus, VMixFunction, VMixTask
-from src.core.scheduler import BroadcastScheduler
-from src.core.vmix_client import VMixClient
-from src.gui.main_window import ConnectionStatusIndicator, MainWindow
-from src.gui.widgets import BroadcastTimeEdit, ClickComboBox, StatusBadge
+from src.engine import (
+    BroadcastScheduler,
+    TaskStatus,
+    VMixClient,
+    VMixFunction,
+    VMixTask,
+)
+from src.ui import (
+    BroadcastTimeEdit,
+    ClickComboBox,
+    ConnectionStatusIndicator,
+    MainWindow,
+    StatusBadge,
+)
 
 
 class TestMainWindowGUI(unittest.TestCase):

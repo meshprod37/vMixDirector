@@ -11,10 +11,14 @@ import time
 import unittest
 from unittest.mock import MagicMock
 
-from src.core.config_manager import ConfigManager
-from src.core.models import TaskStatus, VMixFunction, VMixTask
-from src.core.scheduler import BroadcastScheduler
-from src.core.vmix_client import VMixClient
+from src.engine import (
+    BroadcastScheduler,
+    ConfigManager,
+    TaskStatus,
+    VMixClient,
+    VMixFunction,
+    VMixTask,
+)
 
 
 class TestBroadcastScheduler(unittest.TestCase):

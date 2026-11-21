@@ -16,11 +16,14 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QApplication, QPushButton
 
-from src.core.models import TaskStatus, VMixFunction, VMixTask
-from src.core.scheduler import BroadcastScheduler
-from src.core.vmix_client import VMixClient
-from src.gui.main_window import MainWindow
-from src.gui.widgets import TriggerTableWidget
+from src.engine import (
+    BroadcastScheduler,
+    TaskStatus,
+    VMixClient,
+    VMixFunction,
+    VMixTask,
+)
+from src.ui import MainWindow, TriggerTableWidget
 
 
 class TestGUIActions(unittest.TestCase):
