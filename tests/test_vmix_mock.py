@@ -4,6 +4,7 @@ Compatible with both pytest and python -m unittest.
 """
 
 import socket
+import threading
 from unittest.mock import MagicMock, patch
 import unittest
 
@@ -457,25 +458,73 @@ class TestVMixClient(unittest.TestCase):
 class TestVMixDiscovery(unittest.TestCase):
     """Test suite for discover_vmix_servers with mocked socket and HTTP requests."""
 
-    def test_discover_local_vmix_returns_localhost(self):
-        """When 127.0.0.1 responds with HTTP 200 and <vmix>, return ['127.0.0.1'] immediately."""
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = "<vmix><version>27.0.0.0</version></vmix>"
+    @staticmethod
+    def _addrinfo_entry(ip: str) -> tuple:
+        return (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 0))
 
-        with patch("src.engine.requests.get", return_value=mock_resp) as mock_get, \
-             patch("src.engine.socket.socket") as mock_socket:
-            servers = discover_vmix_servers(port=8088, timeout=0.4)
+    def test_discover_lan_ip_takes_priority_over_localhost(self):
+        """Real LAN IP (e.g. 192.168.90.220) takes priority even when 127.0.0.1 also responds."""
+        probed_ips: list[str] = []
+        probed_lock = threading.Lock()
 
-        self.assertEqual(servers, ["127.0.0.1"])
-        mock_get.assert_called_once_with("http://127.0.0.1:8088/api/", timeout=0.4)
-        mock_socket.assert_not_called()
-
-    def test_discover_lan_vmix_servers_sorted(self):
-        """When localhost is unavailable, scan /24 subnet and return sorted vMix IPs."""
         def fake_requests_get(url, timeout=0.4):
             resp = MagicMock()
-            if url in ("http://192.168.1.50:8088/api/", "http://192.168.1.12:8088/api/"):
+            if url in ("http://127.0.0.1:8088/api/", "http://192.168.90.220:8088/api/"):
+                resp.status_code = 200
+                resp.text = "<vmix><version>27.0.0.0</version></vmix>"
+                return resp
+            raise ReqConnectionError("Connection refused")
+
+        def fake_socket_factory(*args, **kwargs):
+            sock = MagicMock()
+            if len(args) >= 2 and args[1] == socket.SOCK_DGRAM:
+                # Simulate VPN virtual adapter returned by UDP 8.8.8.8 route
+                sock.getsockname.return_value = ("10.8.0.2", 54321)
+                return sock
+
+            def fake_connect(addr):
+                ip, _port = addr
+                with probed_lock:
+                    probed_ips.append(ip)
+                if ip == "192.168.90.220":
+                    return None
+                raise OSError("Timed out")
+
+            sock.connect.side_effect = fake_connect
+            return sock
+
+        fake_addrinfo = [
+            self._addrinfo_entry("127.0.0.1"),
+            self._addrinfo_entry("169.254.12.34"),
+            self._addrinfo_entry("192.168.90.15"),
+        ]
+
+        with patch("src.engine.socket.getaddrinfo", return_value=fake_addrinfo), \
+             patch("src.engine.socket.socket", side_effect=fake_socket_factory), \
+             patch("src.engine.requests.get", side_effect=fake_requests_get):
+            servers = discover_vmix_servers(port=8088, timeout=0.4)
+
+        self.assertEqual(servers, ["192.168.90.220"])
+        self.assertNotIn("127.0.0.1", servers)
+        # Loopback and link-local subnets must be filtered out
+        self.assertFalse(any(ip.startswith("127.") for ip in probed_ips))
+        self.assertFalse(any(ip.startswith("169.254.") for ip in probed_ips))
+        # Both real LAN subnet (from getaddrinfo) and VPN subnet (from UDP) were scanned
+        self.assertIn("192.168.90.220", probed_ips)
+        self.assertIn("10.8.0.1", probed_ips)
+
+    def test_discover_lan_vmix_servers_sorted_and_deduplicated(self):
+        """Scan unique /24 subnets and return numerically sorted vMix LAN IPs."""
+        probed_ips: list[str] = []
+        probed_lock = threading.Lock()
+
+        def fake_requests_get(url, timeout=0.4):
+            resp = MagicMock()
+            if url in (
+                "http://192.168.1.50:8088/api/",
+                "http://192.168.1.12:8088/api/",
+                "http://192.168.90.220:8088/api/",
+            ):
                 resp.status_code = 200
                 resp.text = "<vmix><edition>Pro</edition></vmix>"
                 return resp
@@ -494,21 +543,82 @@ class TestVMixDiscovery(unittest.TestCase):
 
             def fake_connect(addr):
                 ip, _port = addr
-                if ip in ("192.168.1.50", "192.168.1.12", "192.168.1.20"):
+                with probed_lock:
+                    probed_ips.append(ip)
+                if ip in ("192.168.1.50", "192.168.1.12", "192.168.1.20", "192.168.90.220"):
                     return None
                 raise OSError("Timed out")
 
             sock.connect.side_effect = fake_connect
             return sock
 
-        with patch("src.engine.requests.get", side_effect=fake_requests_get), \
-             patch("src.engine.socket.socket", side_effect=fake_socket_factory):
+        fake_addrinfo = [
+            self._addrinfo_entry("192.168.1.10"),
+            self._addrinfo_entry("192.168.1.11"),  # Same /24 subnet; must not duplicate scan
+            self._addrinfo_entry("192.168.90.5"),
+        ]
+
+        with patch("src.engine.socket.getaddrinfo", return_value=fake_addrinfo), \
+             patch("src.engine.socket.socket", side_effect=fake_socket_factory), \
+             patch("src.engine.requests.get", side_effect=fake_requests_get):
             servers = discover_vmix_servers(port=8088, timeout=0.4)
 
-        self.assertEqual(servers, ["192.168.1.12", "192.168.1.50"])
+        self.assertEqual(servers, ["192.168.1.12", "192.168.1.50", "192.168.90.220"])
+        self.assertEqual(len(probed_ips), len(set(probed_ips)))
+        self.assertEqual(len(probed_ips), 254 * 2)
+
+    def test_discover_fallback_to_localhost_when_lan_empty(self):
+        """When LAN scan finds nothing, fall back to 127.0.0.1 and return it if vMix responds."""
+        def fake_requests_get(url, timeout=0.4):
+            resp = MagicMock()
+            if url == "http://127.0.0.1:8088/api/":
+                resp.status_code = 200
+                resp.text = "<vmix><version>27.0.0.0</version></vmix>"
+                return resp
+            raise ReqConnectionError("Connection refused")
+
+        def fake_socket_factory(*args, **kwargs):
+            sock = MagicMock()
+            if len(args) >= 2 and args[1] == socket.SOCK_DGRAM:
+                sock.getsockname.return_value = ("192.168.90.10", 54321)
+                return sock
+            sock.connect.side_effect = OSError("Timed out")
+            return sock
+
+        with patch("src.engine.socket.getaddrinfo", return_value=[self._addrinfo_entry("192.168.90.10")]), \
+             patch("src.engine.socket.socket", side_effect=fake_socket_factory), \
+             patch("src.engine.requests.get", side_effect=fake_requests_get) as mock_get:
+            servers = discover_vmix_servers(port=8088, timeout=0.4)
+
+        self.assertEqual(servers, ["127.0.0.1"])
+        mock_get.assert_called_once_with("http://127.0.0.1:8088/api/", timeout=0.4)
+
+    def test_discover_fallback_to_localhost_when_no_lan_interfaces(self):
+        """When no valid LAN interfaces are detected, still fall back to 127.0.0.1."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = "<vmix><version>27.0.0.0</version></vmix>"
+
+        def fake_socket_factory(*args, **kwargs):
+            sock = MagicMock()
+            sock.connect.side_effect = OSError("Network unreachable")
+            return sock
+
+        fake_addrinfo = [
+            self._addrinfo_entry("127.0.0.1"),
+            self._addrinfo_entry("169.254.5.10"),
+        ]
+
+        with patch("src.engine.socket.getaddrinfo", return_value=fake_addrinfo), \
+             patch("src.engine.socket.socket", side_effect=fake_socket_factory), \
+             patch("src.engine.requests.get", return_value=mock_resp) as mock_get:
+            servers = discover_vmix_servers(port=8088, timeout=0.4)
+
+        self.assertEqual(servers, ["127.0.0.1"])
+        mock_get.assert_called_once_with("http://127.0.0.1:8088/api/", timeout=0.4)
 
     def test_discover_no_vmix_found_returns_empty_list(self):
-        """When neither localhost nor any LAN host responds, return an empty list."""
+        """When neither LAN hosts nor 127.0.0.1 respond, return an empty list."""
         def fake_socket_factory(*args, **kwargs):
             sock = MagicMock()
             if len(args) >= 2 and args[1] == socket.SOCK_DGRAM:
@@ -517,13 +627,12 @@ class TestVMixDiscovery(unittest.TestCase):
             sock.connect.side_effect = OSError("Connection refused")
             return sock
 
-        with patch("src.engine.requests.get", side_effect=ReqConnectionError("Refused")), \
+        with patch("src.engine.socket.getaddrinfo", return_value=[self._addrinfo_entry("10.0.0.5")]), \
              patch("src.engine.socket.socket", side_effect=fake_socket_factory), \
-             patch("src.engine.socket.gethostbyname", return_value="10.0.0.5") as mock_gethostbyname:
+             patch("src.engine.requests.get", side_effect=ReqConnectionError("Refused")):
             servers = discover_vmix_servers(port=8099, timeout=0.2)
 
         self.assertEqual(servers, [])
-        mock_gethostbyname.assert_called_once()
 
 
 if __name__ == "__main__":

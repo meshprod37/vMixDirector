@@ -484,28 +484,44 @@ def _check_vmix_http(ip: str, port: int, timeout: float) -> bool:
         return False
 
 
-def _get_local_ip() -> Optional[str]:
-    """Determine the primary non-loopback IPv4 address of the local machine."""
+def _is_valid_lan_ipv4(ip: str) -> bool:
+    """Return True if ip is a valid non-loopback, non-link-local IPv4 address."""
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return not (addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+
+
+def _get_local_ips() -> list[str]:
+    """Collect unique local non-loopback, non-link-local IPv4 addresses."""
+    ips: list[str] = []
+    seen: set[str] = set()
+
+    def _add_ip(candidate: Optional[str]) -> None:
+        if candidate and candidate not in seen and _is_valid_lan_ipv4(candidate):
+            seen.add(candidate)
+            ips.append(candidate)
+
+    try:
+        addr_infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for info in addr_infos:
+            if len(info) >= 5 and info[4]:
+                _add_ip(info[4][0])
+    except OSError:
+        pass
+
     udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         udp_sock.settimeout(0.3)
         udp_sock.connect(("8.8.8.8", 80))
-        local_ip = udp_sock.getsockname()[0]
-        if local_ip and not local_ip.startswith("127."):
-            return local_ip
+        _add_ip(udp_sock.getsockname()[0])
     except OSError:
         pass
     finally:
         udp_sock.close()
 
-    try:
-        fallback_ip = socket.gethostbyname(socket.gethostname())
-        if fallback_ip and not fallback_ip.startswith("127."):
-            return fallback_ip
-    except OSError:
-        pass
-
-    return None
+    return ips
 
 
 def _probe_vmix_host(ip: str, port: int, timeout: float) -> Optional[str]:
@@ -525,12 +541,13 @@ def _probe_vmix_host(ip: str, port: int, timeout: float) -> Optional[str]:
     return None
 
 
-def discover_vmix_servers(port: int = 8088, timeout: float = 0.4) -> List[str]:
+def discover_vmix_servers(port: int = 8088, timeout: float = 0.4) -> list[str]:
     """
-    Discover active vMix HTTP API servers on localhost and the local /24 subnet.
+    Discover active vMix HTTP API servers on local /24 LAN subnets, falling back to localhost.
 
-    Checks 127.0.0.1 first; if unavailable, scans hosts .1-.254 on the local /24
-    network concurrently via TCP port probe followed by HTTP GET /api/ verification.
+    Collects all local non-loopback, non-link-local IPv4 addresses, scans hosts .1-.254
+    across unique /24 subnets concurrently via TCP port probe followed by HTTP GET /api/
+    verification. Returns sorted LAN IPs if any are found; otherwise checks 127.0.0.1 as fallback.
 
     :param port: vMix Web Controller port (default: 8088).
     :param timeout: HTTP request timeout in seconds (default: 0.4).
@@ -538,40 +555,49 @@ def discover_vmix_servers(port: int = 8088, timeout: float = 0.4) -> List[str]:
     """
     logger.info("Starting vMix server discovery on port %d...", port)
 
+    local_ips = _get_local_ips()
+    subnets: list[ipaddress.IPv4Network] = []
+    seen_subnets: set[ipaddress.IPv4Network] = set()
+    for local_ip in local_ips:
+        try:
+            network = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
+        except ValueError as exc:
+            logger.warning("Invalid local IP '%s' for subnet calculation: %s", local_ip, exc)
+            continue
+        if network not in seen_subnets:
+            seen_subnets.add(network)
+            subnets.append(network)
+
+    candidate_ips = [str(host) for network in subnets for host in network.hosts()]
+    found_ips: list[str] = []
+
+    if candidate_ips:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=80) as executor:
+            futures = {
+                executor.submit(_probe_vmix_host, ip, port, timeout): ip
+                for ip in candidate_ips
+            }
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    result = future.result()
+                    if result is not None:
+                        found_ips.append(result)
+                except Exception as exc:
+                    logger.debug("Discovery probe failed for %s: %s", futures[future], exc)
+    else:
+        logger.warning("Could not determine any local LAN IP for vMix subnet discovery.")
+
+    if found_ips:
+        found_ips.sort(key=ipaddress.IPv4Address)
+        logger.info("vMix server discovery complete. Found %d LAN server(s): %s", len(found_ips), found_ips)
+        return found_ips
+
     if _check_vmix_http("127.0.0.1", port, timeout):
-        logger.info("Discovered local vMix server at 127.0.0.1:%d", port)
+        logger.info("Discovered local vMix server fallback at 127.0.0.1:%d", port)
         return ["127.0.0.1"]
 
-    local_ip = _get_local_ip()
-    if not local_ip:
-        logger.warning("Could not determine local LAN IP for vMix subnet discovery.")
-        return []
-
-    try:
-        network = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
-    except ValueError as exc:
-        logger.warning("Invalid local IP '%s' for subnet calculation: %s", local_ip, exc)
-        return []
-
-    candidate_ips = [str(host) for host in network.hosts()]
-    found_ips: List[str] = []
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=60) as executor:
-        futures = {
-            executor.submit(_probe_vmix_host, ip, port, timeout): ip
-            for ip in candidate_ips
-        }
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                result = future.result()
-                if result is not None:
-                    found_ips.append(result)
-            except Exception as exc:
-                logger.debug("Discovery probe failed for %s: %s", futures[future], exc)
-
-    found_ips.sort(key=ipaddress.IPv4Address)
-    logger.info("vMix server discovery complete. Found %d server(s): %s", len(found_ips), found_ips)
-    return found_ips
+    logger.info("vMix server discovery complete. No servers found.")
+    return []
 
 
 # ============================================================================
