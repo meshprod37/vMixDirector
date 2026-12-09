@@ -4,14 +4,17 @@ vMix broadcast automation engine: Models, HTTP Client, Scheduler, and Config Man
 
 from __future__ import annotations
 
+import concurrent.futures
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse
@@ -51,6 +54,16 @@ class FunctionMetadata:
     supports_input: bool = False
     supports_duration: bool = False
 
+    @property
+    def requires_input(self) -> bool:
+        """Alias for supports_input indicating the function expects an Input target."""
+        return self.supports_input
+
+    @property
+    def requires_duration(self) -> bool:
+        """Alias for supports_duration indicating the function uses a Duration parameter."""
+        return self.supports_duration
+
 
 # Parameter support registry for standard vMix functions
 FUNCTION_METADATA: dict[str, FunctionMetadata] = {
@@ -67,6 +80,10 @@ FUNCTION_METADATA: dict[str, FunctionMetadata] = {
     "Cut": FunctionMetadata(supports_input=True, supports_duration=False),
     "OverlayInput1In": FunctionMetadata(supports_input=True, supports_duration=False),
     "OverlayInput2In": FunctionMetadata(supports_input=True, supports_duration=False),
+    "AudioOn": FunctionMetadata(supports_input=True, supports_duration=False),
+    "AudioOff": FunctionMetadata(supports_input=True, supports_duration=False),
+    "MasterBusOn": FunctionMetadata(supports_input=True, supports_duration=False),
+    "MasterBusOff": FunctionMetadata(supports_input=True, supports_duration=False),
 
     # Commands with Input and Duration
     "Fade": FunctionMetadata(supports_input=True, supports_duration=True),
@@ -118,6 +135,10 @@ class VMixFunction(str, Enum):
     OVERLAY_INPUT_1_OUT = "OverlayInput1Out"
     OVERLAY_INPUT_2_IN = "OverlayInput2In"
     OVERLAY_INPUT_2_OUT = "OverlayInput2Out"
+    AUDIO_ON = "AudioOn"
+    AUDIO_OFF = "AudioOff"
+    MASTER_BUS_ON = "MasterBusOn"
+    MASTER_BUS_OFF = "MasterBusOff"
 
     # Aliases for exact function names requested in specifications
     StartStreaming = "StartStreaming"
@@ -131,6 +152,10 @@ class VMixFunction(str, Enum):
     OverlayInput1Out = "OverlayInput1Out"
     OverlayInput2In = "OverlayInput2In"
     OverlayInput2Out = "OverlayInput2Out"
+    AudioOn = "AudioOn"
+    AudioOff = "AudioOff"
+    MasterBusOn = "MasterBusOn"
+    MasterBusOff = "MasterBusOff"
 
     def __str__(self) -> str:
         return self.value
@@ -147,6 +172,12 @@ class VMixFunction(str, Enum):
 
 
 _TIME_REGEX = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$")
+
+# Virtual studio commands that map to specific vMix HTTP API function + extra query parameters
+_VMIX_API_OVERRIDES: dict[str, Tuple[str, dict[str, str]]] = {
+    "MasterBusOn": ("AudioBusOn", {"Value": "M"}),
+    "MasterBusOff": ("AudioBusOff", {"Value": "M"}),
+}
 
 
 class VMixTask(BaseModel):
@@ -250,14 +281,19 @@ class VMixTask(BaseModel):
         """
         Build query parameter dictionary for vMix HTTP API call (?Function=...&Input=...&Duration=...).
         Filters out Input and Duration if they are not applicable to the function.
+        Maps virtual studio functions (e.g. MasterBusOn/Off) to vMix API parameters.
         """
-        params: dict[str, str] = {"Function": self.function_name}
+        api_function, extra_params = _VMIX_API_OVERRIDES.get(
+            self.function_name, (self.function_name, {})
+        )
+        params: dict[str, str] = {"Function": api_function}
         meta = get_function_metadata(self.function)
 
         if meta.supports_input and self.input_target is not None:
             params["Input"] = str(self.input_target)
         if meta.supports_duration and self.duration_ms is not None:
             params["Duration"] = str(self.duration_ms)
+        params.update(extra_params)
 
         return params
 
@@ -436,6 +472,106 @@ class VMixClient:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+
+
+def _check_vmix_http(ip: str, port: int, timeout: float) -> bool:
+    """Verify whether a host serves the vMix XML API at /api/."""
+    url = f"http://{ip}:{port}/api/"
+    try:
+        response = requests.get(url, timeout=timeout)
+        return response.status_code == 200 and "<vmix>" in response.text.lower()
+    except RequestException:
+        return False
+
+
+def _get_local_ip() -> Optional[str]:
+    """Determine the primary non-loopback IPv4 address of the local machine."""
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        udp_sock.settimeout(0.3)
+        udp_sock.connect(("8.8.8.8", 80))
+        local_ip = udp_sock.getsockname()[0]
+        if local_ip and not local_ip.startswith("127."):
+            return local_ip
+    except OSError:
+        pass
+    finally:
+        udp_sock.close()
+
+    try:
+        fallback_ip = socket.gethostbyname(socket.gethostname())
+        if fallback_ip and not fallback_ip.startswith("127."):
+            return fallback_ip
+    except OSError:
+        pass
+
+    return None
+
+
+def _probe_vmix_host(ip: str, port: int, timeout: float) -> Optional[str]:
+    """Check TCP port availability quickly before verifying vMix HTTP API."""
+    tcp_timeout = min(0.3, float(timeout))
+    tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        tcp_sock.settimeout(tcp_timeout)
+        tcp_sock.connect((ip, port))
+    except OSError:
+        return None
+    finally:
+        tcp_sock.close()
+
+    if _check_vmix_http(ip, port, timeout):
+        return ip
+    return None
+
+
+def discover_vmix_servers(port: int = 8088, timeout: float = 0.4) -> List[str]:
+    """
+    Discover active vMix HTTP API servers on localhost and the local /24 subnet.
+
+    Checks 127.0.0.1 first; if unavailable, scans hosts .1-.254 on the local /24
+    network concurrently via TCP port probe followed by HTTP GET /api/ verification.
+
+    :param port: vMix Web Controller port (default: 8088).
+    :param timeout: HTTP request timeout in seconds (default: 0.4).
+    :return: Sorted list of discovered IPv4 addresses.
+    """
+    logger.info("Starting vMix server discovery on port %d...", port)
+
+    if _check_vmix_http("127.0.0.1", port, timeout):
+        logger.info("Discovered local vMix server at 127.0.0.1:%d", port)
+        return ["127.0.0.1"]
+
+    local_ip = _get_local_ip()
+    if not local_ip:
+        logger.warning("Could not determine local LAN IP for vMix subnet discovery.")
+        return []
+
+    try:
+        network = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
+    except ValueError as exc:
+        logger.warning("Invalid local IP '%s' for subnet calculation: %s", local_ip, exc)
+        return []
+
+    candidate_ips = [str(host) for host in network.hosts()]
+    found_ips: List[str] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=60) as executor:
+        futures = {
+            executor.submit(_probe_vmix_host, ip, port, timeout): ip
+            for ip in candidate_ips
+        }
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                result = future.result()
+                if result is not None:
+                    found_ips.append(result)
+            except Exception as exc:
+                logger.debug("Discovery probe failed for %s: %s", futures[future], exc)
+
+    found_ips.sort(key=ipaddress.IPv4Address)
+    logger.info("vMix server discovery complete. Found %d server(s): %s", len(found_ips), found_ips)
+    return found_ips
 
 
 # ============================================================================
@@ -877,6 +1013,7 @@ __all__ = [
     "VMixFunction",
     "VMixTask",
     "VMixClient",
+    "discover_vmix_servers",
     "BroadcastScheduler",
     "ConfigManager",
 ]

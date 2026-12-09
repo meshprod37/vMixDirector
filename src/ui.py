@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Dict, List, Optional
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from PyQt6 import QtCore, QtGui, QtWidgets
@@ -21,6 +22,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -42,6 +44,7 @@ from src.engine import (
     VMixClient,
     VMixFunction,
     VMixTask,
+    discover_vmix_servers,
     get_function_metadata,
 )
 
@@ -371,6 +374,39 @@ class ConnectionTestWorker(QtCore.QThread):
             self.result_signal.emit(False, str(exc))
 
 
+def _extract_port_from_host(host: str, default_port: int = 8088) -> int:
+    """Extract TCP port from a host/URL string, falling back to default_port."""
+    text = host.strip()
+    if not text:
+        return default_port
+    if "://" not in text:
+        text = f"http://{text}"
+    try:
+        parsed = urlparse(text)
+        if parsed.port is not None:
+            return parsed.port
+    except ValueError:
+        pass
+    return default_port
+
+
+class VMixDiscoveryWorker(QtCore.QThread):
+    """Background worker for non-blocking LAN discovery of vMix servers."""
+    result_signal = pyqtSignal(list)
+
+    def __init__(self, port: int = 8088, parent: Optional[QtCore.QObject] = None) -> None:
+        super().__init__(parent)
+        self.port = int(port)
+
+    def run(self) -> None:
+        try:
+            servers = discover_vmix_servers(self.port)
+            self.result_signal.emit(servers)
+        except Exception as exc:
+            logger.exception("Error during vMix server discovery: %s", exc)
+            self.result_signal.emit([])
+
+
 class MainWindow(QMainWindow):
     """
     Main broadcast automation operator interface for vMix live productions.
@@ -410,8 +446,10 @@ class MainWindow(QMainWindow):
         self.task_updated_signal.connect(self._on_task_updated_slot)
         self.schedule_finished_signal.connect(self._on_schedule_finished_slot)
 
-        # Active test worker reference
+        # Active background worker references
         self._test_worker: Optional[ConnectionTestWorker] = None
+        self._discovery_worker: Optional[VMixDiscoveryWorker] = None
+        self._discovery_port: int = 8088
 
         # Row to task mapping: task_id -> VMixTask
         self._task_map: Dict[str, VMixTask] = {}
@@ -482,6 +520,12 @@ class MainWindow(QMainWindow):
         self.host_input.setPlaceholderText("http://127.0.0.1:8088")
         self.host_input.setFixedWidth(240)
 
+        # Auto IP Discovery Button
+        self.btn_auto_ip = QPushButton("Auto IP")
+        self.btn_auto_ip.setFixedWidth(95)
+        self.btn_auto_ip.setToolTip("Scan local network for vMix instances")
+        self.btn_auto_ip.clicked.connect(self._on_auto_ip_clicked)
+
         # Test Connect Button
         self.btn_test_connect = QPushButton("Test Connect")
         self.btn_test_connect.setFixedWidth(110)
@@ -492,6 +536,7 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(host_label)
         layout.addWidget(self.host_input)
+        layout.addWidget(self.btn_auto_ip)
         layout.addWidget(self.btn_test_connect)
         layout.addWidget(self.connection_indicator)
 
@@ -1164,8 +1209,10 @@ class MainWindow(QMainWindow):
         self.btn_disarm.setEnabled(is_armed)
 
         # Editing controls locked during broadcast
+        is_scanning = self._discovery_worker is not None and self._discovery_worker.isRunning()
         self.host_input.setEnabled(not is_armed)
-        self.btn_test_connect.setEnabled(not is_armed)
+        self.btn_auto_ip.setEnabled(not is_armed and not is_scanning)
+        self.btn_test_connect.setEnabled(not is_armed and not is_scanning)
         self.btn_add_trigger.setEnabled(not is_armed)
         self.btn_load_preset.setEnabled(not is_armed)
 
@@ -1188,8 +1235,60 @@ class MainWindow(QMainWindow):
             self._update_row_field_states(r)
 
     # ------------------------------------------------------------------------
-    # Connection Testing
+    # Connection Testing & Auto-Discovery
     # ------------------------------------------------------------------------
+
+    def _on_auto_ip_clicked(self) -> None:
+        """Start background LAN discovery for vMix servers."""
+        if self._is_armed:
+            return
+        if self._discovery_worker is not None and self._discovery_worker.isRunning():
+            return
+
+        port = _extract_port_from_host(self.host_input.text(), default_port=8088)
+        self._discovery_port = port
+
+        self.btn_auto_ip.setEnabled(False)
+        self.btn_test_connect.setEnabled(False)
+        self.btn_auto_ip.setText("Scanning...")
+        logger.info("Scanning local network for vMix...")
+
+        self._discovery_worker = VMixDiscoveryWorker(port=port, parent=self)
+        self._discovery_worker.result_signal.connect(self._on_discovery_finished)
+        self._discovery_worker.start()
+
+    @QtCore.pyqtSlot(list)
+    def _on_discovery_finished(self, discovered_ips: List[str]) -> None:
+        """Handle completion of background vMix network discovery."""
+        self.btn_auto_ip.setText("Auto IP")
+        self.btn_auto_ip.setEnabled(not self._is_armed)
+        self.btn_test_connect.setEnabled(not self._is_armed)
+
+        port = self._discovery_port
+        if not discovered_ips:
+            logger.warning(
+                "No vMix instances found on port %d. Check Web Controller settings.",
+                port,
+            )
+            return
+
+        if len(discovered_ips) == 1:
+            ip = discovered_ips[0]
+            self.host_input.setText(f"http://{ip}:{port}")
+            logger.info("vMix found at %s", ip)
+            return
+
+        selected_ip, accepted = QInputDialog.getItem(
+            self,
+            "Select vMix Instance",
+            "Multiple vMix servers found on the network. Select IP:",
+            discovered_ips,
+            0,
+            False,
+        )
+        if accepted and selected_ip:
+            self.host_input.setText(f"http://{selected_ip}:{port}")
+            logger.info("vMix found at %s", selected_ip)
 
     def _on_test_connect_clicked(self) -> None:
         """Initiate background connection test."""
@@ -1202,7 +1301,8 @@ class MainWindow(QMainWindow):
         self._test_worker.start()
 
     def _on_connection_test_finished(self, success: bool, message: str) -> None:
-        self.btn_test_connect.setEnabled(True)
+        is_scanning = self._discovery_worker is not None and self._discovery_worker.isRunning()
+        self.btn_test_connect.setEnabled(not self._is_armed and not is_scanning)
         if success:
             self.connection_indicator.set_state(
                 ConnectionStatusIndicator.STATE_CONNECTED,
@@ -1280,6 +1380,8 @@ class MainWindow(QMainWindow):
             self.scheduler.stop()
         if self._test_worker and self._test_worker.isRunning():
             self._test_worker.wait(1000)
+        if self._discovery_worker and self._discovery_worker.isRunning():
+            self._discovery_worker.wait(1000)
         event.accept()
 
 
@@ -1294,5 +1396,6 @@ __all__ = [
     "QtLogHandler",
     "StatusBadge",
     "TriggerTableWidget",
+    "VMixDiscoveryWorker",
 ]
 

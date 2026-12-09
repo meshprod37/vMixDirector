@@ -11,7 +11,14 @@ from unittest.mock import MagicMock, patch
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QCheckBox, QLineEdit, QMessageBox, QSpinBox
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QInputDialog,
+    QLineEdit,
+    QMessageBox,
+    QSpinBox,
+)
 
 from src.engine import (
     BroadcastScheduler,
@@ -26,6 +33,7 @@ from src.ui import (
     ConnectionStatusIndicator,
     MainWindow,
     StatusBadge,
+    VMixDiscoveryWorker,
 )
 
 
@@ -55,6 +63,9 @@ class TestMainWindowGUI(unittest.TestCase):
     def test_window_components_initialized(self):
         """Verify all essential UI elements exist on MainWindow."""
         self.assertEqual(self.window.host_input.text(), "http://127.0.0.1:8088")
+        self.assertIsNotNone(self.window.btn_auto_ip)
+        self.assertEqual(self.window.btn_auto_ip.text(), "Auto IP")
+        self.assertTrue(self.window.btn_auto_ip.isEnabled())
         self.assertIsNotNone(self.window.btn_test_connect)
         self.assertIsNotNone(self.window.connection_indicator)
         self.assertIsNotNone(self.window.clock_label)
@@ -375,6 +386,101 @@ class TestMainWindowGUI(unittest.TestCase):
 
         content = self.window.log_viewer.toPlainText()
         self.assertIn("Test broadcast message 12345", content)
+
+    def test_audio_commands_in_combo_and_field_locking(self):
+        """
+        Verify AudioOn, AudioOff, MasterBusOn, and MasterBusOff appear in the command
+        dropdown, keep Input enabled, and disable + clear Duration.
+        """
+        task = VMixTask(
+            trigger_time="12:00:00",
+            function=VMixFunction.Fade,
+            input_target="Cam1",
+            duration_ms=1000,
+        )
+        row = self.window.add_task_to_table(task)
+
+        func_combo: ClickComboBox = self.window.table.cellWidget(row, MainWindow.COL_FUNCTION)
+        input_widget: QLineEdit = self.window.table.cellWidget(row, MainWindow.COL_INPUT)
+        duration_widget: QSpinBox = self.window.table.cellWidget(row, MainWindow.COL_DURATION)
+
+        for cmd_name in ("AudioOn", "AudioOff", "MasterBusOn", "MasterBusOff"):
+            self.assertNotEqual(
+                func_combo.findText(cmd_name),
+                -1,
+                f"{cmd_name} should be available in Function QComboBox",
+            )
+
+        for cmd_name in ("MasterBusOn", "AudioOff", "MasterBusOff", "AudioOn"):
+            # Reset to Fade with duration first to ensure Duration gets cleared each time
+            func_combo.setCurrentText("Fade")
+            duration_widget.setValue(800)
+            self.assertTrue(duration_widget.isEnabled())
+
+            func_combo.setCurrentText(cmd_name)
+            self.assertTrue(input_widget.isEnabled(), f"Input must stay enabled for {cmd_name}")
+            self.assertFalse(duration_widget.isEnabled(), f"Duration must be disabled for {cmd_name}")
+            self.assertEqual(duration_widget.value(), 0, f"Duration must be cleared for {cmd_name}")
+            self.assertIsNone(task.duration_ms)
+
+    def test_auto_ip_scanning_state_and_single_result(self):
+        """Verify clicking Auto IP starts background worker, locks buttons, and fills single IP."""
+        mock_worker = MagicMock(spec=VMixDiscoveryWorker)
+        mock_worker.isRunning.return_value = True
+
+        with patch("src.ui.VMixDiscoveryWorker", return_value=mock_worker) as mock_worker_cls:
+            self.window.btn_auto_ip.click()
+
+            mock_worker_cls.assert_called_once_with(port=8088, parent=self.window)
+            mock_worker.start.assert_called_once()
+            self.assertEqual(self.window.btn_auto_ip.text(), "Scanning...")
+            self.assertFalse(self.window.btn_auto_ip.isEnabled())
+            self.assertFalse(self.window.btn_test_connect.isEnabled())
+
+        QApplication.processEvents()
+        self.assertIn("Scanning local network for vMix...", self.window.log_viewer.toPlainText())
+
+        # Finish discovery with 1 server found
+        mock_worker.isRunning.return_value = False
+        self.window._on_discovery_finished(["192.168.1.77"])
+        QApplication.processEvents()
+
+        self.assertEqual(self.window.btn_auto_ip.text(), "Auto IP")
+        self.assertTrue(self.window.btn_auto_ip.isEnabled())
+        self.assertTrue(self.window.btn_test_connect.isEnabled())
+        self.assertEqual(self.window.host_input.text(), "http://192.168.1.77:8088")
+        self.assertIn("vMix found at 192.168.1.77", self.window.log_viewer.toPlainText())
+
+    def test_auto_ip_multiple_results_and_empty_results(self):
+        """Verify QInputDialog selection for multiple IPs and warning log when none found."""
+        self.window._discovery_port = 8088
+
+        with patch.object(
+            QInputDialog,
+            "getItem",
+            return_value=("192.168.1.20", True),
+        ) as mock_get_item:
+            self.window._on_discovery_finished(["192.168.1.10", "192.168.1.20"])
+            mock_get_item.assert_called_once()
+
+        self.assertEqual(self.window.host_input.text(), "http://192.168.1.20:8088")
+
+        self.window._on_discovery_finished([])
+        QApplication.processEvents()
+        self.assertIn(
+            "No vMix instances found on port 8088. Check Web Controller settings.",
+            self.window.log_viewer.toPlainText(),
+        )
+
+    def test_auto_ip_locked_when_armed(self):
+        """Verify Auto IP button is disabled during ARMED mode and re-enabled when DISARMED."""
+        self.window._update_arm_state_ui(is_armed=True)
+        self.assertFalse(self.window.btn_auto_ip.isEnabled())
+        self.assertFalse(self.window.host_input.isEnabled())
+
+        self.window._update_arm_state_ui(is_armed=False)
+        self.assertTrue(self.window.btn_auto_ip.isEnabled())
+        self.assertTrue(self.window.host_input.isEnabled())
 
 
 if __name__ == "__main__":
