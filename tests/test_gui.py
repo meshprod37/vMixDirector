@@ -31,6 +31,7 @@ from src.ui import (
     BroadcastTimeEdit,
     ClickComboBox,
     ConnectionStatusIndicator,
+    DragHandleWidget,
     MainWindow,
     StatusBadge,
     VMixDiscoveryWorker,
@@ -97,6 +98,9 @@ class TestMainWindowGUI(unittest.TestCase):
         self.assertEqual(row, 0)
 
         # Verify cell widgets
+        drag_widget = self.window.table.cellWidget(0, MainWindow.COL_DRAG)
+        self.assertIsInstance(drag_widget, DragHandleWidget)
+
         cb_container = self.window.table.cellWidget(0, MainWindow.COL_ON)
         cb = cb_container.findChild(QCheckBox)
         self.assertTrue(cb.isChecked())
@@ -105,7 +109,7 @@ class TestMainWindowGUI(unittest.TestCase):
         self.assertIsInstance(time_widget, BroadcastTimeEdit)
         self.assertEqual(time_widget.get_time(), "11:30:00")
 
-        func_widget = self.window.table.cellWidget(0, MainWindow.COL_FUNCTION)
+        func_widget = self.window.table.cellWidget(0, MainWindow.COL_FUNC)
         self.assertIsInstance(func_widget, ClickComboBox)
         self.assertFalse(func_widget.isEditable())
         self.assertEqual(func_widget.currentText(), "Fade")
@@ -481,6 +485,13 @@ class TestMainWindowGUI(unittest.TestCase):
         self.window._update_arm_state_ui(is_armed=False)
         self.assertTrue(self.window.btn_auto_ip.isEnabled())
         self.assertTrue(self.window.host_input.isEnabled())
+
+    def test_auto_ip_uses_green_arm_color_scheme(self):
+        """Verify Auto IP button uses the same green palette and bold white text as ARM / START."""
+        style = self.window.btn_auto_ip.styleSheet()
+        self.assertEqual(self.window.btn_auto_ip.objectName(), "BtnAutoIp")
+        for expected in ("#2E7D32", "#388E3C", "#1B5E20", "#1B3520", "#6E8873", "#FFFFFF", "font-weight: 800"):
+            self.assertIn(expected, style)
 
 
 if __name__ == "__main__":

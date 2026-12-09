@@ -142,12 +142,245 @@ class ClickComboBox(QComboBox):
             self.showPopup()
 
 
-class TriggerTableWidget(QTableWidget):
+class DragHandleWidget(QWidget):
     """
-    Custom table widget that intercepts the Delete key to trigger row deletion.
+    Grip handle ('≡') placed in COL_DRAG for initiating safe custom-MIME row reordering.
     """
 
+    def __init__(
+        self,
+        table: "TriggerTableWidget",
+        drag_col: int = 0,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._table = table
+        self._drag_col = drag_col
+        self._is_locked = False
+        self._is_hovered = False
+        self._drag_start_pos: Optional[QtCore.QPoint] = None
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._label = QLabel("≡")
+        self._label.setObjectName("DragHandleLabel")
+        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._label.setFixedSize(22, 24)
+        layout.addWidget(self._label)
+
+        self.setToolTip("Drag to reorder trigger")
+        self._update_appearance()
+
+    def is_locked(self) -> bool:
+        return self._is_locked
+
+    def set_locked(self, locked: bool) -> None:
+        """Lock or unlock drag handle (dimmed and non-draggable when ARMED)."""
+        self._is_locked = locked
+        self.setEnabled(not locked)
+        if locked:
+            self._is_hovered = False
+            self._drag_start_pos = None
+        self.setToolTip("Reordering disabled while ARMED" if locked else "Drag to reorder trigger")
+        self._update_appearance()
+
+    def _update_appearance(self) -> None:
+        if self._is_locked:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self._label.setStyleSheet(
+                "color: #3B3E4A; background-color: transparent; font-size: 16px; font-weight: bold; border-radius: 4px;"
+            )
+        elif self._is_hovered:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._label.setStyleSheet(
+                "color: #ECEFF1; background-color: #2A2D3D; font-size: 16px; font-weight: bold; border-radius: 4px;"
+            )
+        else:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._label.setStyleSheet(
+                "color: #78909C; background-color: transparent; font-size: 16px; font-weight: bold; border-radius: 4px;"
+            )
+
+    def _get_row(self) -> Optional[int]:
+        for r in range(self._table.rowCount()):
+            if self._table.cellWidget(r, self._drag_col) is self:
+                return r
+        return None
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        if not self._is_locked:
+            self._is_hovered = True
+            self._update_appearance()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._is_hovered = False
+        self._update_appearance()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._is_locked or not self.isEnabled():
+            event.ignore()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_pos = event.position().toPoint()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._is_locked or not self.isEnabled():
+            return
+        if not (event.buttons() & Qt.MouseButton.LeftButton) or self._drag_start_pos is None:
+            return
+        distance = (event.position().toPoint() - self._drag_start_pos).manhattanLength()
+        if distance < QtWidgets.QApplication.startDragDistance():
+            return
+
+        source_row = self._get_row()
+        if source_row is None:
+            return
+
+        self._drag_start_pos = None
+        mime_data = QtCore.QMimeData()
+        mime_data.setData(TriggerTableWidget.ROW_MIME_TYPE, str(source_row).encode("utf-8"))
+
+        drag = QtGui.QDrag(self)
+        drag.setMimeData(mime_data)
+        drag.setPixmap(self.grab())
+        drag.setHotSpot(event.position().toPoint())
+        drag.exec(Qt.DropAction.MoveAction)
+
+        self._update_appearance()
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        self._drag_start_pos = None
+        self._update_appearance()
+        super().mouseReleaseEvent(event)
+
+
+class TriggerTableWidget(QTableWidget):
+    """
+    Custom table widget that intercepts the Delete key and handles safe custom-MIME
+    drag-and-drop row reordering with a visual insertion indicator.
+    """
+
+    ROW_MIME_TYPE = "application/x-vmix-trigger-row"
+
     delete_requested = pyqtSignal()
+    row_move_requested = pyqtSignal(int, int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._drag_locked: bool = False
+        self._drop_indicator_row: Optional[int] = None
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+
+    def set_drag_locked(self, locked: bool) -> None:
+        """Enable or disable drop acceptance (used during ARMED broadcast mode)."""
+        self._drag_locked = locked
+        if locked and self._drop_indicator_row is not None:
+            self._drop_indicator_row = None
+            self.viewport().update()
+
+    def _can_accept_drag(self, event: QtGui.QDropEvent) -> bool:
+        return (
+            not self._drag_locked
+            and event.mimeData() is not None
+            and event.mimeData().hasFormat(self.ROW_MIME_TYPE)
+        )
+
+    def _compute_insert_row(self, y: int) -> int:
+        row_count = self.rowCount()
+        if row_count == 0:
+            return 0
+        row_at_y = self.rowAt(y)
+        if row_at_y < 0:
+            return 0 if y < 0 else row_count
+        top = self.rowViewportPosition(row_at_y)
+        height = self.rowHeight(row_at_y)
+        if y < top + height / 2:
+            return row_at_y
+        return row_at_y + 1
+
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        if self._can_accept_drag(event):
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+            self._drop_indicator_row = self._compute_insert_row(int(event.position().y()))
+            self.viewport().update()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
+        if self._can_accept_drag(event):
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+            new_row = self._compute_insert_row(int(event.position().y()))
+            if new_row != self._drop_indicator_row:
+                self._drop_indicator_row = new_row
+                self.viewport().update()
+        else:
+            if self._drop_indicator_row is not None:
+                self._drop_indicator_row = None
+                self.viewport().update()
+            event.ignore()
+
+    def dragLeaveEvent(self, event: QtGui.QDragLeaveEvent) -> None:
+        if self._drop_indicator_row is not None:
+            self._drop_indicator_row = None
+            self.viewport().update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        self._drop_indicator_row = None
+        self.viewport().update()
+
+        if not self._can_accept_drag(event):
+            event.ignore()
+            return
+
+        raw_bytes = bytes(event.mimeData().data(self.ROW_MIME_TYPE))
+        try:
+            source_row = int(raw_bytes.decode("utf-8").strip())
+        except (ValueError, UnicodeDecodeError):
+            event.ignore()
+            return
+
+        insert_index = self._compute_insert_row(int(event.position().y()))
+        target_row = insert_index - 1 if insert_index > source_row else insert_index
+
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+
+        if 0 <= source_row < self.rowCount() and 0 <= target_row < self.rowCount() and source_row != target_row:
+            self.row_move_requested.emit(source_row, target_row)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        if self._drop_indicator_row is None or self._drag_locked:
+            return
+
+        row_count = self.rowCount()
+        if row_count == 0:
+            line_y = 2
+        elif self._drop_indicator_row <= 0:
+            line_y = max(1, self.rowViewportPosition(0) + 1)
+        elif self._drop_indicator_row >= row_count:
+            last_bottom = self.rowViewportPosition(row_count - 1) + self.rowHeight(row_count - 1)
+            line_y = min(last_bottom - 1, max(1, self.viewport().height() - 2))
+        else:
+            line_y = self.rowViewportPosition(self._drop_indicator_row)
+
+        painter = QtGui.QPainter(self.viewport())
+        painter.setPen(QtGui.QPen(QtGui.QColor("#0087FF"), 2))
+        painter.drawLine(0, line_y, self.viewport().width(), line_y)
+        painter.end()
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
@@ -248,8 +481,16 @@ class StatusBadge(QWidget):
         },
     }
 
-    def __init__(self, status: TaskStatus = TaskStatus.PENDING, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        status: TaskStatus = TaskStatus.PENDING,
+        error_message: Optional[str] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
+        self._status: TaskStatus = status
+        self._error_message: Optional[str] = error_message
+
         layout = QHBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -258,10 +499,20 @@ class StatusBadge(QWidget):
         self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._label)
 
-        self.set_status(status)
+        self.set_status(status, error_message=error_message)
+
+    @property
+    def status(self) -> TaskStatus:
+        return self._status
+
+    @property
+    def error_message(self) -> Optional[str]:
+        return self._error_message
 
     def set_status(self, status: TaskStatus, error_message: Optional[str] = None) -> None:
         """Update badge appearance based on the task status."""
+        self._status = status
+        self._error_message = error_message
         cfg = self._STYLE_CONFIG.get(status, self._STYLE_CONFIG[TaskStatus.PENDING])
         self._label.setText(status.value)
         self._label.setStyleSheet(
@@ -415,13 +666,15 @@ class MainWindow(QMainWindow):
     task_updated_signal = pyqtSignal(object)  # VMixTask thread-safe bridge
     schedule_finished_signal = pyqtSignal()  # Schedule completion bridge
 
-    COL_ON = 0
-    COL_TIME = 1
-    COL_FUNCTION = 2
-    COL_INPUT = 3
-    COL_DURATION = 4
-    COL_STATUS = 5
-    COL_DELETE = 6
+    COL_DRAG = 0
+    COL_ON = 1
+    COL_TIME = 2
+    COL_FUNC = 3
+    COL_FUNCTION = COL_FUNC
+    COL_INPUT = 4
+    COL_DURATION = 5
+    COL_STATUS = 6
+    COL_DELETE = 7
 
     def __init__(
         self,
@@ -522,8 +775,24 @@ class MainWindow(QMainWindow):
 
         # Auto IP Discovery Button
         self.btn_auto_ip = QPushButton("Auto IP")
+        self.btn_auto_ip.setObjectName("BtnAutoIp")
         self.btn_auto_ip.setFixedWidth(95)
+        self.btn_auto_ip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_auto_ip.setToolTip("Scan local network for vMix instances")
+        self.btn_auto_ip.setStyleSheet(
+            """
+            QPushButton#BtnAutoIp {
+                background-color: #2E7D32;
+                color: #FFFFFF;
+                font-weight: 800;
+                border: 1px solid #388E3C;
+                border-radius: 6px;
+            }
+            QPushButton#BtnAutoIp:hover { background-color: #388E3C; }
+            QPushButton#BtnAutoIp:pressed { background-color: #1B5E20; border-color: #2E7D32; }
+            QPushButton#BtnAutoIp:disabled { background-color: #1B3520; color: #6E8873; border-color: #25452B; }
+            """
+        )
         self.btn_auto_ip.clicked.connect(self._on_auto_ip_clicked)
 
         # Test Connect Button
@@ -674,10 +943,11 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(title_bar)
 
-        # TriggerTableWidget with keyboard Delete/Backspace interception
+        # TriggerTableWidget with keyboard Delete/Backspace interception & drag-and-drop
         self.table = TriggerTableWidget()
-        self.table.setColumnCount(7)
+        self.table.setColumnCount(8)
         self.table.setHorizontalHeaderLabels([
+            "",
             "On",
             "Time (HH:MM:SS)",
             "Function",
@@ -693,14 +963,17 @@ class MainWindow(QMainWindow):
         self.table.setAlternatingRowColors(True)
 
         header = self.table.horizontalHeader()
+        header.setSectionResizeMode(self.COL_DRAG, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_DRAG, 30)
+
         header.setSectionResizeMode(self.COL_ON, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(self.COL_ON, 45)
 
         header.setSectionResizeMode(self.COL_TIME, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(self.COL_TIME, 120)
 
-        header.setSectionResizeMode(self.COL_FUNCTION, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(self.COL_FUNCTION, 170)
+        header.setSectionResizeMode(self.COL_FUNC, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.COL_FUNC, 170)
 
         header.setSectionResizeMode(self.COL_INPUT, QHeaderView.ResizeMode.Stretch)
 
@@ -717,6 +990,8 @@ class MainWindow(QMainWindow):
         self.table.cellClicked.connect(self._on_table_cell_clicked)
         # Delete selected rows when Delete or Backspace key is pressed
         self.table.delete_requested.connect(self._delete_selected_rows)
+        # Reorder rows on drag-and-drop
+        self.table.row_move_requested.connect(self.move_row)
 
         layout.addWidget(self.table)
 
@@ -809,8 +1084,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------------
 
     def add_task_to_table(self, task: VMixTask) -> int:
-        """Insert a task row into the table with all interactive controls."""
+        """Append a task row to the table with all interactive controls."""
         row = self.table.rowCount()
+        return self._insert_task_row(row, task)
+
+    def _insert_task_row(self, row: int, task: VMixTask) -> int:
+        """Insert a task row at the given index and populate all cell widgets."""
         self.table.insertRow(row)
 
         self._task_map[task.id] = task
@@ -820,7 +1099,13 @@ class MainWindow(QMainWindow):
         id_item.setData(Qt.ItemDataRole.UserRole, task.id)
         self.table.setItem(row, self.COL_ON, id_item)
 
-        # Col 0: On (Checkbox)
+        # Col 0: Drag Handle (≡)
+        drag_handle = DragHandleWidget(self.table, drag_col=self.COL_DRAG)
+        if self._is_armed:
+            drag_handle.set_locked(True)
+        self.table.setCellWidget(row, self.COL_DRAG, drag_handle)
+
+        # Col 1: On (Checkbox)
         cb_container = QWidget()
         cb_layout = QHBoxLayout(cb_container)
         cb_layout.setContentsMargins(0, 0, 0, 0)
@@ -829,14 +1114,18 @@ class MainWindow(QMainWindow):
         checkbox.setChecked(task.is_enabled)
         checkbox.toggled.connect(lambda checked, tid=task.id: self._on_task_enabled_toggled(tid, checked))
         cb_layout.addWidget(checkbox)
+        if self._is_armed:
+            cb_container.setEnabled(False)
         self.table.setCellWidget(row, self.COL_ON, cb_container)
 
-        # Col 1: Time (BroadcastTimeEdit with "99:99:99;0" input mask)
+        # Col 2: Time (BroadcastTimeEdit with "99:99:99;0" input mask)
         time_edit = BroadcastTimeEdit(task.trigger_time)
         time_edit.timeChanged.connect(lambda time_str, tid=task.id: self._on_task_time_changed(tid, time_str))
+        if self._is_armed:
+            time_edit.setEnabled(False)
         self.table.setCellWidget(row, self.COL_TIME, time_edit)
 
-        # Col 2: Function (ClickComboBox, non-editable, opens on click)
+        # Col 3: Function (ClickComboBox, non-editable, opens on click)
         func_combo = ClickComboBox()
         func_combo.setEditable(False)
         for member in VMixFunction:
@@ -846,15 +1135,17 @@ class MainWindow(QMainWindow):
         func_combo.currentTextChanged.connect(
             lambda text, tid=task.id: self._on_task_function_changed(tid, text)
         )
-        self.table.setCellWidget(row, self.COL_FUNCTION, func_combo)
+        if self._is_armed:
+            func_combo.setEnabled(False)
+        self.table.setCellWidget(row, self.COL_FUNC, func_combo)
 
-        # Col 3: Input (QLineEdit)
+        # Col 4: Input (QLineEdit)
         input_edit = QLineEdit(task.input_target or "")
         input_edit.setPlaceholderText("Input # / Name")
         input_edit.textChanged.connect(lambda text, tid=task.id: self._on_task_input_changed(tid, text))
         self.table.setCellWidget(row, self.COL_INPUT, input_edit)
 
-        # Col 4: Duration (QSpinBox)
+        # Col 5: Duration (QSpinBox)
         duration_spin = QSpinBox()
         duration_spin.setRange(0, 60000)
         duration_spin.setSingleStep(100)
@@ -865,11 +1156,11 @@ class MainWindow(QMainWindow):
         )
         self.table.setCellWidget(row, self.COL_DURATION, duration_spin)
 
-        # Col 5: Status Badge
-        badge = StatusBadge(status=task.status)
+        # Col 6: Status Badge
+        badge = StatusBadge(status=task.status, error_message=task.error_message)
         self.table.setCellWidget(row, self.COL_STATUS, badge)
 
-        # Col 6: Delete Action Button (✕)
+        # Col 7: Delete Action Button (✕)
         del_container = QWidget()
         del_layout = QHBoxLayout(del_container)
         del_layout.setContentsMargins(0, 0, 0, 0)
@@ -918,6 +1209,102 @@ class MainWindow(QMainWindow):
         self._update_row_field_states(row)
         return row
 
+    def get_ordered_tasks(self) -> List[VMixTask]:
+        """Return tasks ordered according to their current visual row order in the table."""
+        ordered: List[VMixTask] = []
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, self.COL_ON)
+            if item:
+                tid = item.data(Qt.ItemDataRole.UserRole)
+                task = self._task_map.get(tid)
+                if task is not None:
+                    ordered.append(task)
+        return ordered
+
+    def _sync_task_map_order(self) -> None:
+        """Rebuild self._task_map so its iteration order matches the table rows."""
+        self._task_map = {task.id: task for task in self.get_ordered_tasks()}
+
+    def move_row(self, source_row: int, target_row: int) -> None:
+        """
+        Safely move a trigger row from source_row to target_row, preserving all
+        widget values, task status, field locking, and synchronizing task order.
+        """
+        if self._is_armed:
+            logger.warning("Row reordering is blocked while scheduler is ARMED.")
+            return
+
+        row_count = self.table.rowCount()
+        if (
+            source_row < 0
+            or source_row >= row_count
+            or target_row < 0
+            or target_row >= row_count
+            or source_row == target_row
+        ):
+            return
+
+        id_item = self.table.item(source_row, self.COL_ON)
+        task_id = id_item.data(Qt.ItemDataRole.UserRole) if id_item else None
+        task = self._task_map.get(task_id) if task_id else None
+        if task is None:
+            return
+
+        # Read current UI widget values before removing source_row
+        cb_container = self.table.cellWidget(source_row, self.COL_ON)
+        cb = cb_container.findChild(QCheckBox) if cb_container else None
+        if cb is not None:
+            task.is_enabled = cb.isChecked()
+
+        time_widget = self.table.cellWidget(source_row, self.COL_TIME)
+        raw_time: Optional[str] = None
+        time_is_valid = True
+        if isinstance(time_widget, BroadcastTimeEdit):
+            raw_time = time_widget.get_time()
+            time_is_valid = time_widget.is_valid()
+            if time_is_valid and raw_time:
+                task.trigger_time = raw_time
+
+        func_widget = self.table.cellWidget(source_row, self.COL_FUNC)
+        if isinstance(func_widget, QComboBox) and func_widget.currentText().strip():
+            task.function = func_widget.currentText().strip()
+
+        meta = get_function_metadata(task.function_name)
+
+        input_widget = self.table.cellWidget(source_row, self.COL_INPUT)
+        if isinstance(input_widget, QLineEdit):
+            if meta.supports_input:
+                text = input_widget.text().strip()
+                task.input_target = text if text else None
+            else:
+                task.input_target = None
+
+        duration_widget = self.table.cellWidget(source_row, self.COL_DURATION)
+        if isinstance(duration_widget, QSpinBox):
+            if meta.supports_duration:
+                val = duration_widget.value()
+                task.duration_ms = val if val > 0 else None
+            else:
+                task.duration_ms = None
+
+        badge_widget = self.table.cellWidget(source_row, self.COL_STATUS)
+        if isinstance(badge_widget, StatusBadge):
+            task.status = badge_widget.status
+            task.error_message = badge_widget.error_message
+
+        # Remove old row (keeping task in _task_map and scheduler) and re-insert at target_row
+        self.table.removeRow(source_row)
+        self._insert_task_row(target_row, task)
+
+        if not time_is_valid and raw_time is not None:
+            new_time_widget = self.table.cellWidget(target_row, self.COL_TIME)
+            if isinstance(new_time_widget, BroadcastTimeEdit):
+                new_time_widget.setText(raw_time)
+                new_time_widget._validate_and_apply()
+
+        self._sync_task_map_order()
+        self.table.selectRow(target_row)
+
     def _find_row_by_task_id(self, task_id: str) -> Optional[int]:
         for r in range(self.table.rowCount()):
             item = self.table.item(r, self.COL_ON)
@@ -927,7 +1314,7 @@ class MainWindow(QMainWindow):
 
     def _on_table_cell_clicked(self, row: int, col: int) -> None:
         """Immediately display dropdown when clicking anywhere in Function column."""
-        if col == self.COL_FUNCTION and not self._is_armed:
+        if col == self.COL_FUNC and not self._is_armed:
             widget = self.table.cellWidget(row, col)
             if isinstance(widget, QComboBox):
                 widget.showPopup()
@@ -943,7 +1330,7 @@ class MainWindow(QMainWindow):
         task_id = item.data(Qt.ItemDataRole.UserRole)
         task = self._task_map.get(task_id)
 
-        func_widget = self.table.cellWidget(row, self.COL_FUNCTION)
+        func_widget = self.table.cellWidget(row, self.COL_FUNC)
         input_widget = self.table.cellWidget(row, self.COL_INPUT)
         duration_widget = self.table.cellWidget(row, self.COL_DURATION)
 
@@ -1142,8 +1529,8 @@ class MainWindow(QMainWindow):
                 time_widget.setFocus()
                 return
 
-        # 2. Count active and total tasks
-        tasks = list(self._task_map.values())
+        # 2. Count active and total tasks (in visual table row order)
+        tasks = self.get_ordered_tasks()
         total_count = len(tasks)
         active_count = sum(1 for t in tasks if t.is_enabled)
 
@@ -1215,16 +1602,20 @@ class MainWindow(QMainWindow):
         self.btn_test_connect.setEnabled(not is_armed and not is_scanning)
         self.btn_add_trigger.setEnabled(not is_armed)
         self.btn_load_preset.setEnabled(not is_armed)
+        self.table.set_drag_locked(is_armed)
 
         # Lock/unlock cell widgets in table
         for r in range(self.table.rowCount()):
+            drag_handle = self.table.cellWidget(r, self.COL_DRAG)
+            if isinstance(drag_handle, DragHandleWidget):
+                drag_handle.set_locked(is_armed)
             cb_container = self.table.cellWidget(r, self.COL_ON)
             if cb_container:
                 cb_container.setEnabled(not is_armed)
             time_widget = self.table.cellWidget(r, self.COL_TIME)
             if time_widget:
                 time_widget.setEnabled(not is_armed)
-            func_widget = self.table.cellWidget(r, self.COL_FUNCTION)
+            func_widget = self.table.cellWidget(r, self.COL_FUNC)
             if func_widget:
                 func_widget.setEnabled(not is_armed)
             del_container = self.table.cellWidget(r, self.COL_DELETE)
@@ -1332,7 +1723,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            tasks = list(self._task_map.values())
+            tasks = self.get_ordered_tasks()
             host = self.host_input.text().strip()
             ConfigManager.save_preset(filepath, host, tasks)
             logger.info("Preset saved successfully to: %s", filepath)
@@ -1390,6 +1781,7 @@ __all__ = [
     "ClickComboBox",
     "ConnectionStatusIndicator",
     "ConnectionTestWorker",
+    "DragHandleWidget",
     "LogEmitter",
     "LogViewer",
     "MainWindow",
